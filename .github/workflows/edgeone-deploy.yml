@@ -1,6 +1,10 @@
 name: Deploy to EdgeOne
 
 on:
+  push:
+    branches:
+      - main
+      - master
   workflow_dispatch:
     inputs:
       project_name:
@@ -163,8 +167,8 @@ jobs:
         id: deploy
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
-          EDGEONE_PROJECT_NAME: ${{ inputs.project_name }}
-          EDGEONE_AREA: ${{ inputs.area }}
+          EDGEONE_PROJECT_NAME: ${{ inputs.project_name || 'moontvplus' }}
+          EDGEONE_AREA: ${{ inputs.area || 'overseas' }}
         run: |
           if [ -z "$EDGEONE_API_TOKEN" ]; then
             echo "EDGEONE_API_TOKEN secret is required" >&2
@@ -182,7 +186,7 @@ jobs:
           echo "project_id=$project_id" >> "$GITHUB_OUTPUT"
 
       - name: Sync EdgeOne environment variables
-        if: ${{ inputs.sync_environment }}
+        if: ${{ github.event_name == 'push' || inputs.sync_environment }}
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
         run: |
@@ -217,12 +221,12 @@ jobs:
           done
 
       - name: Redeploy after environment sync
-        if: ${{ inputs.sync_environment }}
+        if: ${{ github.event_name == 'push' || inputs.sync_environment }}
         id: redeploy
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
-          EDGEONE_PROJECT_NAME: ${{ inputs.project_name }}
-          EDGEONE_AREA: ${{ inputs.area }}
+          EDGEONE_PROJECT_NAME: ${{ inputs.project_name || 'moontvplus' }}
+          EDGEONE_AREA: ${{ inputs.area || 'overseas' }}
         run: |
           pnpm exec edgeone makers deploy .edgeone \
             -n "$EDGEONE_PROJECT_NAME" \
@@ -238,10 +242,11 @@ jobs:
         run: |
           final_url="${{ steps.redeploy.outputs.deploy_url || steps.deploy.outputs.deploy_url }}"
           project_id="${{ steps.redeploy.outputs.project_id || steps.deploy.outputs.project_id }}"
+          area="${{ inputs.area || 'overseas' }}"
           {
             echo "## EdgeOne deployment"
             echo
             echo "- Project ID: $project_id"
             echo "- Deploy URL: $final_url"
-            echo "- Area: ${{ inputs.area }}"
+            echo "- Area: $area"
           } >> "$GITHUB_STEP_SUMMARY"
