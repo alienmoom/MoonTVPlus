@@ -305,19 +305,23 @@ jobs:
             console.log(`Matched EdgeOne API endpoint: ${apiBase}`);
 
             const existingList = Array.isArray(existingResp?.EnvVars) ? existingResp.EnvVars : [];
-            const existingMap = new Map(existingList.map((item) => [item.Key, String(item.Value ?? '')]));
+            const existingMap = new Map(existingList.map((item) => [item.Key, item]));
 
-            const toDelete = [];
             const toSet = [];
             const unchanged = [];
 
             for (const [key, value] of target.entries()) {
-              if (existingMap.has(key)) {
-                if (existingMap.get(key) === value) {
+              const existing = existingMap.get(key);
+              if (existing) {
+                if (String(existing.Value ?? '') === value) {
                   unchanged.push(key);
                 } else {
-                  toDelete.push(key);
-                  toSet.push({ Key: key, Value: value });
+                  toSet.push({
+                    ...(existing.Id ? { Id: existing.Id } : {}),
+                    Key: key,
+                    Value: value,
+                    ...(Array.isArray(existing.Env) && existing.Env.length > 0 ? { Env: existing.Env } : {}),
+                  });
                 }
               } else {
                 toSet.push({ Key: key, Value: value });
@@ -333,22 +337,25 @@ jobs:
               return;
             }
 
-            if (toDelete.length > 0) {
-              console.log(`Deleting ${toDelete.length} modified key(s) before updating...`);
-              await callApi(apiBase, 'DeletePagesProjectEnvs', {
+            console.log(`Batch upserting ${toSet.length} environment variable(s) via ModifyPagesProjectEnvs...`);
+            try {
+              await callApi(apiBase, 'ModifyPagesProjectEnvs', {
                 ProjectId: projectId,
-                EnvVars: toDelete,
+                EnvVars: toSet,
               });
+            } catch (batchErr) {
+              console.warn(`::warning::Batch ModifyPagesProjectEnvs failed (${batchErr.message}), falling back to per-variable upsert...`);
+              for (const item of toSet) {
+                console.log(`Upserting ${item.Key}...`);
+                await callApi(apiBase, 'ModifyPagesProjectEnvs', {
+                  ProjectId: projectId,
+                  EnvVars: [item],
+                });
+              }
             }
 
-            console.log(`Batch setting ${toSet.length} environment variable(s)...`);
-            await callApi(apiBase, 'ModifyPagesProjectEnvs', {
-              ProjectId: projectId,
-              EnvVars: toSet,
-            });
-
             fs.appendFileSync(process.env.GITHUB_OUTPUT, 'changed=true\n');
-            console.log('Batch environment sync succeeded!');
+            console.log('Environment sync succeeded!');
           })().catch((err) => {
             console.error(`::error::EdgeOne batch env sync failed: ${err.message}`);
             process.exit(1);
