@@ -38,6 +38,7 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     name: Deploy to EdgeOne Pages
+    timeout-minutes: 15
 
     steps:
       - name: Checkout source code
@@ -170,23 +171,24 @@ jobs:
           EDGEONE_PROJECT_NAME: ${{ inputs.project_name || 'moontvplus' }}
           EDGEONE_AREA: ${{ inputs.area || 'overseas' }}
         run: |
+          set -o pipefail
           if [ -z "$EDGEONE_API_TOKEN" ]; then
             echo "EDGEONE_API_TOKEN secret is required" >&2
             exit 1
           fi
 
-          pnpm exec edgeone makers deploy .edgeone \
+          timeout 300s pnpm exec edgeone makers deploy .edgeone \
             -n "$EDGEONE_PROJECT_NAME" \
             -t "$EDGEONE_API_TOKEN" \
-            -a "$EDGEONE_AREA" | tee edgeone-deploy.log
+            -a "$EDGEONE_AREA" </dev/null | tee edgeone-deploy.log
 
-          deploy_url=$(grep '^EDGEONE_DEPLOY_URL=' edgeone-deploy.log | tail -n 1 | cut -d= -f2-)
-          project_id=$(grep '^EDGEONE_PROJECT_ID=' edgeone-deploy.log | tail -n 1 | cut -d= -f2-)
+          deploy_url=$(grep '^EDGEONE_DEPLOY_URL=' edgeone-deploy.log | tail -n 1 | cut -d= -f2- || true)
+          project_id=$(grep '^EDGEONE_PROJECT_ID=' edgeone-deploy.log | tail -n 1 | cut -d= -f2- || true)
           echo "deploy_url=$deploy_url" >> "$GITHUB_OUTPUT"
           echo "project_id=$project_id" >> "$GITHUB_OUTPUT"
 
       - name: Sync EdgeOne environment variables
-        if: ${{ github.event_name == 'push' || inputs.sync_environment }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_environment }}
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
         run: |
@@ -212,29 +214,52 @@ jobs:
             TURNSTILE_SECRET_KEY
           )
 
+          failed_keys=()
           for key in "${keys[@]}"; do
             value="${!key-}"
             if [ -n "$value" ]; then
               echo "Syncing $key"
-              pnpm exec edgeone makers env set "$key" "$value" -t "$EDGEONE_API_TOKEN"
+              synced=false
+              for attempt in 1 2 3; do
+                set +e
+                output=$(timeout 30s pnpm exec edgeone makers env set "$key" "$value" -t "$EDGEONE_API_TOKEN" </dev/null 2>&1)
+                rc=$?
+                set -e
+                echo "$output"
+                if [ "$rc" -eq 0 ] && ! echo "$output" | grep -qE "Your token is not valid|Jumping to login page|Request failed with status code 522|\[✘\]"; then
+                  synced=true
+                  break
+                fi
+                echo "::warning::Sync $key attempt $attempt failed (exit=$rc), retrying in 5s..."
+                sleep 5
+              done
+              if [ "$synced" != "true" ]; then
+                failed_keys+=("$key")
+              fi
             fi
           done
 
+          if [ "${#failed_keys[@]}" -gt 0 ]; then
+            echo "::error::Failed to sync environment variables: ${failed_keys[*]}"
+            exit 1
+          fi
+
       - name: Redeploy after environment sync
-        if: ${{ github.event_name == 'push' || inputs.sync_environment }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_environment }}
         id: redeploy
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
           EDGEONE_PROJECT_NAME: ${{ inputs.project_name || 'moontvplus' }}
           EDGEONE_AREA: ${{ inputs.area || 'overseas' }}
         run: |
-          pnpm exec edgeone makers deploy .edgeone \
+          set -o pipefail
+          timeout 300s pnpm exec edgeone makers deploy .edgeone \
             -n "$EDGEONE_PROJECT_NAME" \
             -t "$EDGEONE_API_TOKEN" \
-            -a "$EDGEONE_AREA" | tee edgeone-redeploy.log
+            -a "$EDGEONE_AREA" </dev/null | tee edgeone-redeploy.log
 
-          deploy_url=$(grep '^EDGEONE_DEPLOY_URL=' edgeone-redeploy.log | tail -n 1 | cut -d= -f2-)
-          project_id=$(grep '^EDGEONE_PROJECT_ID=' edgeone-redeploy.log | tail -n 1 | cut -d= -f2-)
+          deploy_url=$(grep '^EDGEONE_DEPLOY_URL=' edgeone-redeploy.log | tail -n 1 | cut -d= -f2- || true)
+          project_id=$(grep '^EDGEONE_PROJECT_ID=' edgeone-redeploy.log | tail -n 1 | cut -d= -f2- || true)
           echo "deploy_url=$deploy_url" >> "$GITHUB_OUTPUT"
           echo "project_id=$project_id" >> "$GITHUB_OUTPUT"
 
