@@ -184,68 +184,159 @@ jobs:
 
           deploy_url=$(grep '^EDGEONE_DEPLOY_URL=' edgeone-deploy.log | tail -n 1 | cut -d= -f2- || true)
           project_id=$(grep '^EDGEONE_PROJECT_ID=' edgeone-deploy.log | tail -n 1 | cut -d= -f2- || true)
+          if grep -q 'edgeone\.ai' edgeone-deploy.log; then
+            api_base="https://pages-api.edgeone.ai/v1"
+          else
+            api_base="https://pages-api.cloud.tencent.com/v1"
+          fi
           echo "deploy_url=$deploy_url" >> "$GITHUB_OUTPUT"
           echo "project_id=$project_id" >> "$GITHUB_OUTPUT"
+          echo "api_base=$api_base" >> "$GITHUB_OUTPUT"
 
       - name: Sync EdgeOne environment variables
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_environment }}
+        id: sync_env
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+          EDGEONE_PROJECT_ID: ${{ steps.deploy.outputs.project_id }}
+          EDGEONE_API_BASE: ${{ steps.deploy.outputs.api_base }}
         run: |
-          keys=(
-            NEXT_PUBLIC_STORAGE_TYPE NEXT_PUBLIC_SITE_NAME NEXT_PUBLIC_SEARCH_MAX_PAGE
-            NEXT_PUBLIC_DOUBAN_PROXY_TYPE NEXT_PUBLIC_DOUBAN_PROXY
-            NEXT_PUBLIC_DOUBAN_IMAGE_PROXY_TYPE NEXT_PUBLIC_DOUBAN_IMAGE_PROXY
-            NEXT_PUBLIC_DISABLE_YELLOW_FILTER NEXT_PUBLIC_FLUID_SEARCH
-            NEXT_PUBLIC_PROXY_M3U8_TOKEN NEXT_PUBLIC_DANMAKU_CACHE_EXPIRE_MINUTES
-            NEXT_PUBLIC_VOICE_CHAT_STRATEGY NEXT_PUBLIC_ENABLE_OFFLINE_DOWNLOAD
-            NEXT_PUBLIC_ENABLE_SOURCE_SEARCH NEXT_PUBLIC_IMAGE_PROXY NEXT_PUBLIC_IMAGE_PROXY_PREFIX
-            NEXT_PUBLIC_STORAGE_PREFIX NEXT_PUBLIC_ENABLE_STREAM_PROXY NEXT_PUBLIC_STREAM_PROXY_URL
-            NEXT_PUBLIC_ENABLE_TURNSTILE NEXT_PUBLIC_TURNSTILE_SITE_KEY
-            NEXT_PUBLIC_THEME NEXT_PUBLIC_THEME_COLOR NEXT_PUBLIC_APP_URL NEXT_PUBLIC_BASE_PATH
-            USERNAME PASSWORD UPSTASH_URL UPSTASH_TOKEN TURSO_URL TURSO_TOKEN
-            TMDB_API_KEY TMDB_IMAGE_DOMAIN TMDB_PROXY TMDB_REVERSE_PROXY
-            DANMAKU_API_BASE DANMAKU_API_TOKEN ANNOUNCEMENT CRON_PASSWORD SITE_BASE
-            REDIS_URL KVROCKS_URL INIT_CONFIG CONFIG_SUBSCRIPTION_URL ENABLE_REGISTER
-            ENABLE_TVBOX_SUBSCRIBE TVBOX_SUBSCRIBE_PATH TVBOX_SUBSCRIBE_TOKEN
-            WATCH_ROOM_ENABLED WATCH_ROOM_WS_URL WATCH_ROOM_SERVER_URL
-            WATCH_ROOM_EXTERNAL_SERVER_AUTH WATCH_ROOM_EXTERNAL_SERVER_URL WATCH_ROOM_SERVER_TYPE
-            WEBSOCKET_SECRET WEB_PUSH_EMAIL WEB_PUSH_PRIVATE_KEY WEB_PUSH_PUBLIC_KEY WEB_PUSH_BASEURL
-            TURNSTILE_SECRET_KEY
-          )
+          node - <<'EOF'
+          const fs = require('fs');
 
-          failed_keys=()
-          for key in "${keys[@]}"; do
-            value="${!key-}"
-            if [ -n "$value" ]; then
-              echo "Syncing $key"
-              synced=false
-              for attempt in 1 2 3; do
-                set +e
-                output=$(timeout 30s pnpm exec edgeone makers env set "$key" "$value" -t "$EDGEONE_API_TOKEN" </dev/null 2>&1)
-                rc=$?
-                set -e
-                echo "$output"
-                if [ "$rc" -eq 0 ] && ! echo "$output" | grep -qE "Your token is not valid|Jumping to login page|Request failed with status code 522|\[✘\]"; then
-                  synced=true
-                  break
-                fi
-                echo "::warning::Sync $key attempt $attempt failed (exit=$rc), retrying in 5s..."
-                sleep 5
-              done
-              if [ "$synced" != "true" ]; then
-                failed_keys+=("$key")
-              fi
-            fi
-          done
+          const token = process.env.EDGEONE_API_TOKEN;
+          const projectId = process.env.EDGEONE_PROJECT_ID;
+          const apiBase = process.env.EDGEONE_API_BASE || 'https://pages-api.cloud.tencent.com/v1';
 
-          if [ "${#failed_keys[@]}" -gt 0 ]; then
-            echo "::error::Failed to sync environment variables: ${failed_keys[*]}"
-            exit 1
-          fi
+          if (!token || !projectId) {
+            console.error('Missing EDGEONE_API_TOKEN or EDGEONE_PROJECT_ID');
+            process.exit(1);
+          }
+
+          const keys = [
+            'NEXT_PUBLIC_STORAGE_TYPE', 'NEXT_PUBLIC_SITE_NAME', 'NEXT_PUBLIC_SEARCH_MAX_PAGE',
+            'NEXT_PUBLIC_DOUBAN_PROXY_TYPE', 'NEXT_PUBLIC_DOUBAN_PROXY',
+            'NEXT_PUBLIC_DOUBAN_IMAGE_PROXY_TYPE', 'NEXT_PUBLIC_DOUBAN_IMAGE_PROXY',
+            'NEXT_PUBLIC_DISABLE_YELLOW_FILTER', 'NEXT_PUBLIC_FLUID_SEARCH',
+            'NEXT_PUBLIC_PROXY_M3U8_TOKEN', 'NEXT_PUBLIC_DANMAKU_CACHE_EXPIRE_MINUTES',
+            'NEXT_PUBLIC_VOICE_CHAT_STRATEGY', 'NEXT_PUBLIC_ENABLE_OFFLINE_DOWNLOAD',
+            'NEXT_PUBLIC_ENABLE_SOURCE_SEARCH', 'NEXT_PUBLIC_IMAGE_PROXY', 'NEXT_PUBLIC_IMAGE_PROXY_PREFIX',
+            'NEXT_PUBLIC_STORAGE_PREFIX', 'NEXT_PUBLIC_ENABLE_STREAM_PROXY', 'NEXT_PUBLIC_STREAM_PROXY_URL',
+            'NEXT_PUBLIC_ENABLE_TURNSTILE', 'NEXT_PUBLIC_TURNSTILE_SITE_KEY',
+            'NEXT_PUBLIC_THEME', 'NEXT_PUBLIC_THEME_COLOR', 'NEXT_PUBLIC_APP_URL', 'NEXT_PUBLIC_BASE_PATH',
+            'USERNAME', 'PASSWORD', 'UPSTASH_URL', 'UPSTASH_TOKEN', 'TURSO_URL', 'TURSO_TOKEN',
+            'TMDB_API_KEY', 'TMDB_IMAGE_DOMAIN', 'TMDB_PROXY', 'TMDB_REVERSE_PROXY',
+            'DANMAKU_API_BASE', 'DANMAKU_API_TOKEN', 'ANNOUNCEMENT', 'CRON_PASSWORD', 'SITE_BASE',
+            'REDIS_URL', 'KVROCKS_URL', 'INIT_CONFIG', 'CONFIG_SUBSCRIPTION_URL', 'ENABLE_REGISTER',
+            'ENABLE_TVBOX_SUBSCRIBE', 'TVBOX_SUBSCRIBE_PATH', 'TVBOX_SUBSCRIBE_TOKEN',
+            'WATCH_ROOM_ENABLED', 'WATCH_ROOM_WS_URL', 'WATCH_ROOM_SERVER_URL',
+            'WATCH_ROOM_EXTERNAL_SERVER_AUTH', 'WATCH_ROOM_EXTERNAL_SERVER_URL', 'WATCH_ROOM_SERVER_TYPE',
+            'WEBSOCKET_SECRET', 'WEB_PUSH_EMAIL', 'WEB_PUSH_PRIVATE_KEY', 'WEB_PUSH_PUBLIC_KEY', 'WEB_PUSH_BASEURL',
+            'TURNSTILE_SECRET_KEY',
+          ];
+
+          async function callApi(action, params, maxRetries = 5) {
+            const body = JSON.stringify({ Action: action, ...params });
+            let lastErr;
+            for (let attempt = 1; attempt <= maxRetries; attempt++) {
+              try {
+                const res = await fetch(apiBase, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body,
+                  signal: AbortSignal.timeout(20000),
+                });
+                const text = await res.text();
+                if (!res.ok) {
+                  throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+                }
+                const raw = JSON.parse(text);
+                const payload = raw?.Data?.Response ?? raw;
+                if (raw?.Code && raw.Code !== 0) {
+                  throw new Error(`API Code ${raw.Code}: ${raw.Message || text.slice(0, 200)}`);
+                }
+                if (payload?.Error || payload?.Message) {
+                  throw new Error(`API Error: ${JSON.stringify(payload.Error || payload.Message)}`);
+                }
+                return payload;
+              } catch (err) {
+                lastErr = err;
+                console.warn(`::warning::${action} attempt ${attempt}/${maxRetries} failed: ${err.message}`);
+                if (attempt < maxRetries) {
+                  await new Promise((r) => setTimeout(r, attempt * 3000));
+                }
+              }
+            }
+            throw lastErr;
+          }
+
+          (async () => {
+            console.log(`Using EdgeOne API endpoint: ${apiBase}`);
+            const target = new Map();
+            for (const key of keys) {
+              const val = process.env[key];
+              if (val !== undefined && val !== '') {
+                target.set(key, String(val));
+              }
+            }
+
+            const existingResp = await callApi('DescribePagesProjectEnvs', { ProjectId: projectId });
+            const existingList = Array.isArray(existingResp?.EnvVars) ? existingResp.EnvVars : [];
+            const existingMap = new Map(existingList.map((item) => [item.Key, String(item.Value ?? '')]));
+
+            const toDelete = [];
+            const toSet = [];
+            const unchanged = [];
+
+            for (const [key, value] of target.entries()) {
+              if (existingMap.has(key)) {
+                if (existingMap.get(key) === value) {
+                  unchanged.push(key);
+                } else {
+                  toDelete.push(key);
+                  toSet.push({ Key: key, Value: value });
+                }
+              } else {
+                toSet.push({ Key: key, Value: value });
+              }
+            }
+
+            console.log(`Unchanged (${unchanged.length}): ${unchanged.join(', ') || 'none'}`);
+            console.log(`To update/add (${toSet.length}): ${toSet.map((v) => v.Key).join(', ') || 'none'}`);
+
+            if (toSet.length === 0) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, 'changed=false\n');
+              console.log('All configured environment variables are already up to date.');
+              return;
+            }
+
+            if (toDelete.length > 0) {
+              console.log(`Deleting ${toDelete.length} modified key(s) before updating...`);
+              await callApi('DeletePagesProjectEnvs', {
+                ProjectId: projectId,
+                EnvVars: toDelete,
+              });
+            }
+
+            console.log(`Batch setting ${toSet.length} environment variable(s)...`);
+            await callApi('ModifyPagesProjectEnvs', {
+              ProjectId: projectId,
+              EnvVars: toSet,
+            });
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'changed=true\n');
+            console.log('Batch environment sync succeeded!');
+          })().catch((err) => {
+            console.error(`::error::EdgeOne batch env sync failed: ${err.message}`);
+            process.exit(1);
+          });
+          EOF
 
       - name: Redeploy after environment sync
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_environment }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_environment && steps.sync_env.outputs.changed == 'true' }}
         id: redeploy
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
