@@ -184,14 +184,8 @@ jobs:
 
           deploy_url=$(grep '^EDGEONE_DEPLOY_URL=' edgeone-deploy.log | tail -n 1 | cut -d= -f2- || true)
           project_id=$(grep '^EDGEONE_PROJECT_ID=' edgeone-deploy.log | tail -n 1 | cut -d= -f2- || true)
-          if grep -q 'edgeone\.ai' edgeone-deploy.log; then
-            api_base="https://pages-api.edgeone.ai/v1"
-          else
-            api_base="https://pages-api.cloud.tencent.com/v1"
-          fi
           echo "deploy_url=$deploy_url" >> "$GITHUB_OUTPUT"
           echo "project_id=$project_id" >> "$GITHUB_OUTPUT"
-          echo "api_base=$api_base" >> "$GITHUB_OUTPUT"
 
       - name: Sync EdgeOne environment variables
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_environment }}
@@ -199,14 +193,16 @@ jobs:
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
           EDGEONE_PROJECT_ID: ${{ steps.deploy.outputs.project_id }}
-          EDGEONE_API_BASE: ${{ steps.deploy.outputs.api_base }}
         run: |
           node - <<'EOF'
           const fs = require('fs');
 
           const token = process.env.EDGEONE_API_TOKEN;
           const projectId = process.env.EDGEONE_PROJECT_ID;
-          const apiBase = process.env.EDGEONE_API_BASE || 'https://pages-api.cloud.tencent.com/v1';
+          const ENDPOINTS = [
+            'https://pages-api.edgeone.ai/v1',
+            'https://pages-api.cloud.tencent.com/v1',
+          ];
 
           if (!token || !projectId) {
             console.error('Missing EDGEONE_API_TOKEN or EDGEONE_PROJECT_ID');
@@ -235,12 +231,12 @@ jobs:
             'TURNSTILE_SECRET_KEY',
           ];
 
-          async function callApi(action, params, maxRetries = 5) {
+          async function callApi(baseUrl, action, params, maxRetries = 4) {
             const body = JSON.stringify({ Action: action, ...params });
             let lastErr;
             for (let attempt = 1; attempt <= maxRetries; attempt++) {
               try {
-                const res = await fetch(apiBase, {
+                const res = await fetch(baseUrl, {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -256,7 +252,9 @@ jobs:
                 const raw = JSON.parse(text);
                 const payload = raw?.Data?.Response ?? raw;
                 if (raw?.Code && raw.Code !== 0) {
-                  throw new Error(`API Code ${raw.Code}: ${raw.Message || text.slice(0, 200)}`);
+                  const err = new Error(`API Code ${raw.Code}: ${raw.Message || text.slice(0, 200)}`);
+                  err.apiCode = raw.Code;
+                  throw err;
                 }
                 if (payload?.Error || payload?.Message) {
                   throw new Error(`API Error: ${JSON.stringify(payload.Error || payload.Message)}`);
@@ -264,7 +262,10 @@ jobs:
                 return payload;
               } catch (err) {
                 lastErr = err;
-                console.warn(`::warning::${action} attempt ${attempt}/${maxRetries} failed: ${err.message}`);
+                if (err.apiCode === 109) {
+                  throw err;
+                }
+                console.warn(`::warning::${action} (${baseUrl}) attempt ${attempt}/${maxRetries} failed: ${err.message}`);
                 if (attempt < maxRetries) {
                   await new Promise((r) => setTimeout(r, attempt * 3000));
                 }
@@ -274,7 +275,6 @@ jobs:
           }
 
           (async () => {
-            console.log(`Using EdgeOne API endpoint: ${apiBase}`);
             const target = new Map();
             for (const key of keys) {
               const val = process.env[key];
@@ -283,7 +283,27 @@ jobs:
               }
             }
 
-            const existingResp = await callApi('DescribePagesProjectEnvs', { ProjectId: projectId });
+            let apiBase = ENDPOINTS[0];
+            let existingResp;
+            for (const candidate of ENDPOINTS) {
+              try {
+                console.log(`Trying EdgeOne API endpoint: ${candidate}`);
+                existingResp = await callApi(candidate, 'DescribePagesProjectEnvs', { ProjectId: projectId });
+                apiBase = candidate;
+                break;
+              } catch (err) {
+                if (err.apiCode === 109) {
+                  console.log(`Endpoint ${candidate} rejected token region (Code 109), trying next endpoint...`);
+                  continue;
+                }
+                throw err;
+              }
+            }
+            if (!existingResp) {
+              throw new Error('Token region rejected by all EdgeOne API endpoints');
+            }
+            console.log(`Matched EdgeOne API endpoint: ${apiBase}`);
+
             const existingList = Array.isArray(existingResp?.EnvVars) ? existingResp.EnvVars : [];
             const existingMap = new Map(existingList.map((item) => [item.Key, String(item.Value ?? '')]));
 
@@ -315,14 +335,14 @@ jobs:
 
             if (toDelete.length > 0) {
               console.log(`Deleting ${toDelete.length} modified key(s) before updating...`);
-              await callApi('DeletePagesProjectEnvs', {
+              await callApi(apiBase, 'DeletePagesProjectEnvs', {
                 ProjectId: projectId,
                 EnvVars: toDelete,
               });
             }
 
             console.log(`Batch setting ${toSet.length} environment variable(s)...`);
-            await callApi('ModifyPagesProjectEnvs', {
+            await callApi(apiBase, 'ModifyPagesProjectEnvs', {
               ProjectId: projectId,
               EnvVars: toSet,
             });
