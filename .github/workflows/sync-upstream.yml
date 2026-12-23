@@ -1,0 +1,134 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # 约每 5 天检测一次（每月 1/6/11/16/21/26 日 UTC 02:00，即北京时间 10:00）
+    - cron: '0 2 1,6,11,16,21,26 * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    name: Sync from mtvpls/MoonTVPlus
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch and merge upstream changes
+        id: sync
+        env:
+          UPSTREAM_REPO: https://github.com/mtvpls/MoonTVPlus.git
+          UPSTREAM_BRANCH: main
+          TARGET_BRANCH: main
+          HAS_PAT: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM_REPO" || git remote set-url upstream "$UPSTREAM_REPO"
+          git fetch upstream "$UPSTREAM_BRANCH"
+
+          AHEAD_COUNT=$(git rev-list --count "HEAD..upstream/$UPSTREAM_BRANCH")
+          LATEST_SHA=$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")
+          LATEST_MSG=$(git log -1 --pretty=%s "upstream/$UPSTREAM_BRANCH")
+
+          echo "ahead_count=$AHEAD_COUNT" >> "$GITHUB_OUTPUT"
+          echo "latest_sha=$LATEST_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$AHEAD_COUNT" -eq 0 ]; then
+            echo "Already up to date with upstream/$UPSTREAM_BRANCH ($LATEST_SHA)."
+            {
+              echo "## Sync Upstream"
+              echo
+              echo "- 状态：已是最新，无需同步"
+              echo "- 上游最新提交：\`$LATEST_SHA\` $LATEST_MSG"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "Found $AHEAD_COUNT new commit(s) from upstream/$UPSTREAM_BRANCH."
+
+          WORKFLOW_FILES=$(git log --name-only --pretty=format: "HEAD..upstream/$UPSTREAM_BRANCH" -- .github/workflows/ | awk 'NF' | sort -u || true)
+          if [ -n "$WORKFLOW_FILES" ] && [ "$HAS_PAT" != "true" ]; then
+            echo "::error::上游更新包含 .github/workflows/ 变更，默认 GITHUB_TOKEN 无权推送 workflow 文件。请在仓库 Secrets 中添加带 repo + workflow 权限的 UPSTREAM_SYNC_TOKEN。"
+            {
+              echo "## Sync Upstream 失败（缺少 PAT 权限）"
+              echo
+              echo "检测到上游新增了 **$AHEAD_COUNT** 个提交，且包含以下工作流文件变更："
+              echo
+              while IFS= read -r wf; do
+                [ -n "$wf" ] && echo "- \`$wf\`"
+              done <<< "$WORKFLOW_FILES"
+              echo
+              echo "GitHub 默认的 \`GITHUB_TOKEN\` 无权推送包含 \`.github/workflows/\` 变更的提交，且推送后也不会自动触发 \`Deploy to EdgeOne\`。"
+              echo
+              echo "请到仓库 **Settings -> Secrets and variables -> Actions** 添加名为 \`UPSTREAM_SYNC_TOKEN\` 的 Secret（Personal Access Token，Classic 需勾选 \`repo\` 和 \`workflow\`；Fine-grained 需授予本仓库 \`Contents: Read and write\` 与 \`Workflows: Read and write\`），然后重新运行本工作流。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if ! git merge --no-edit --no-ff "upstream/$UPSTREAM_BRANCH"; then
+            echo "Merge reported conflicts, applying conflict resolution rules..."
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              status="${line:0:2}"
+              file="${line:3}"
+              case "$file" in
+                .github/workflows/docker-image*.yml)
+                  echo "Keeping deleted workflow removed: $file"
+                  git rm -f -- "$file"
+                  ;;
+                .github/workflows/edgeone-deploy.yml)
+                  echo "Keeping local EdgeOne auto-deploy workflow: $file"
+                  git checkout --ours -- "$file"
+                  git add -- "$file"
+                  ;;
+                *)
+                  if [ "$status" = "UD" ] || [ "$status" = "DD" ]; then
+                    echo "Accepting upstream deletion: $file"
+                    git rm -f -- "$file"
+                  else
+                    echo "Accepting upstream version: $file"
+                    git checkout --theirs -- "$file"
+                    git add -- "$file"
+                  fi
+                  ;;
+              esac
+            done < <(git status --porcelain | grep -E '^(UU|AA|DD|AU|UA|DU|UD) ' || true)
+
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              echo "::error::仍有未解决的合并冲突，请手动处理。"
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+
+            git commit --no-edit
+          fi
+
+          git push origin "HEAD:$TARGET_BRANCH"
+
+          {
+            echo "## Sync Upstream 成功"
+            echo
+            echo "- 同步提交数：**$AHEAD_COUNT**"
+            echo "- 上游最新提交：\`$LATEST_SHA\` $LATEST_MSG"
+            if [ "$HAS_PAT" = "true" ]; then
+              echo "- EdgeOne 自动部署：已使用 \`UPSTREAM_SYNC_TOKEN\` 推送，将自动触发 \`Deploy to EdgeOne\`"
+            else
+              echo "- EdgeOne 自动部署：当前使用默认 \`GITHUB_TOKEN\` 推送，GitHub 不会自动触发 \`Deploy to EdgeOne\`；建议配置 \`UPSTREAM_SYNC_TOKEN\` 以打通自动部署"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
